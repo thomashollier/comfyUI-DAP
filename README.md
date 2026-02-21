@@ -18,21 +18,27 @@ Both models take equirectangular panorama images as input and produce depth maps
 
 ## Installation
 
-Clone this repository into your ComfyUI `custom_nodes` directory:
+Clone this repository into your ComfyUI `custom_nodes` directory. The `--recursive` flag is **required** — the DAP and DA-2 model architectures live in git submodules (`dap/` and `da2_repo/`) and the nodes will fail to load without them.
 
 ```bash
 cd ComfyUI/custom_nodes
 git clone --recursive https://github.com/thomashollier/comfyUI-DAP.git
 ```
 
-Install dependencies:
+If you already cloned without `--recursive`, initialize the submodules manually:
 
 ```bash
 cd comfyUI-DAP
+git submodule update --init --recursive
+```
+
+Install dependencies:
+
+```bash
 pip install -r requirements.txt
 ```
 
-Restart ComfyUI. Model weights are downloaded automatically on first use.
+Restart ComfyUI. Model weights (~1.4 GB each) are downloaded automatically on first use — DAP weights go to ComfyUI's `models/dap/` directory, DA-2 weights are cached by HuggingFace Hub.
 
 ## Example Workflows
 
