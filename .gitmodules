@@ -4,3 +4,6 @@
 [submodule "da2_repo"]
 	path = da2_repo
 	url = https://github.com/EnVision-Research/DA-2.git
+[submodule "panda_repo"]
+	path = panda_repo
+	url = https://github.com/caozidong/PanDA.git

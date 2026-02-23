@@ -1,4 +1,5 @@
 import os
+import math
 import struct
 import torch
 import torch.nn.functional as F
@@ -9,6 +10,10 @@ import folder_paths
 
 from .dap_wrapper import DAPModel, download_dap_weights, load_dap_weights
 from .da2_wrapper import DA2Model
+from .panda_wrapper import PanDAModel, download_panda_weights, load_panda_weights
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
 
 
 class DAPModelLoader:
@@ -384,7 +389,7 @@ class DepthToNormals:
     CATEGORY = "depth/DAP"
     DESCRIPTION = (
         "Compute surface normals from an equirectangular depth map.\n"
-        "Works with both DAP and DA-2 depth output.\n"
+        "Works with DAP, DA-2, and PanDA depth output.\n"
         "Output is RGB-encoded normals: (normal + 1) / 2."
     )
 
@@ -428,6 +433,185 @@ class DepthToNormals:
         return (torch.stack(results),)
 
 
+class DepthGamma:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "depth": ("IMAGE",),
+                "gamma": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("depth",)
+    FUNCTION = "apply_gamma"
+    CATEGORY = "depth/DAP"
+    DESCRIPTION = (
+        "Apply a gamma (power) curve to a depth map.\n"
+        "gamma < 1 expands near values (brightens darks).\n"
+        "gamma > 1 compresses near values (darkens darks).\n"
+        "Works with any depth source (DAP, DA-2, PanDA)."
+    )
+
+    def apply_gamma(self, depth, gamma):
+        return (torch.clamp(depth, 0.0, 1.0).pow(gamma),)
+
+
+class PanDAModelLoader:
+    _model_cache = {}
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "encoder": (["vitl", "vitb", "vits"], {"default": "vitl"}),
+            },
+        }
+
+    RETURN_TYPES = ("PANDA_MODEL",)
+    RETURN_NAMES = ("panda_model",)
+    FUNCTION = "load_model"
+    CATEGORY = "depth/PanDA"
+    DESCRIPTION = (
+        "Load the PanDA (Panoramic Depth Anything) model.\n"
+        "Downloads weights on first use from HuggingFace.\n"
+        "Available encoders: vits (Small), vitb (Base), vitl (Large)."
+    )
+
+    def load_model(self, encoder):
+        if encoder in self._model_cache:
+            return (self._model_cache[encoder],)
+
+        models_dir = folder_paths.models_dir
+        weight_path = download_panda_weights(models_dir, encoder)
+
+        model = PanDAModel(encoder=encoder)
+        model = load_panda_weights(model, weight_path)
+        model.eval()
+
+        self._model_cache[encoder] = model
+        return (model,)
+
+
+class PanDADepthEstimation:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "panda_model": ("PANDA_MODEL",),
+                "image": ("IMAGE",),
+                "depth_mapping": (["none", "log", "inverse"], {"default": "none"}),
+                "depth_min": ("FLOAT", {"default": 0.1, "min": 0.001, "max": 10.0, "step": 0.01}),
+                "depth_max": ("FLOAT", {"default": 100.0, "min": 1.0, "max": 1000.0, "step": 1.0}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "IMAGE")
+    RETURN_NAMES = ("depth", "mask")
+    FUNCTION = "estimate"
+    CATEGORY = "depth/PanDA"
+    DESCRIPTION = (
+        "Run PanDA depth estimation on an equirectangular input image.\n"
+        "Outputs: depth map and an all-ones mask (for compatibility with DAP nodes).\n\n"
+        "depth_mapping controls how PanDA's sigmoid output is converted to depth:\n"
+        "  none — raw sigmoid output (same as DAP/DA-2 handling)\n"
+        "  log — exponential mapping for linearizing log-depth\n"
+        "  inverse — disparity-to-depth mapping\n"
+        "depth_min / depth_max set the depth range for log and inverse modes."
+    )
+
+    def estimate(self, panda_model, image, depth_mapping, depth_min, depth_max):
+        device = mm.get_torch_device()
+        panda_model.to(device)
+
+        B, H, W, C = image.shape
+
+        # ComfyUI [B,H,W,C] float [0,1] -> [B,C,H,W]
+        img_tensor = image.permute(0, 3, 1, 2).to(device)
+
+        # Resize to 518x1036 (PanDA's official 2:1 ERP size, multiple of 14)
+        target_h, target_w = 518, 1036
+        img_tensor = F.interpolate(
+            img_tensor, size=(target_h, target_w),
+            mode="bilinear", align_corners=False,
+        )
+
+        # Apply ImageNet normalization (DINOv2 backbone expects it)
+        mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
+        std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+        img_tensor = (img_tensor - mean) / std
+
+        depth_out = []
+        mask_out = []
+
+        pbar = comfy.utils.ProgressBar(B)
+
+        with torch.no_grad():
+            for i in range(B):
+                frame = img_tensor[i : i + 1]
+                outputs = panda_model(frame)
+
+                pred_depth = outputs["pred_depth"]  # [1, 1, H_out, W_out]
+
+                # Interpolate back to original resolution
+                pred_depth = F.interpolate(
+                    pred_depth, size=(H, W),
+                    mode="bilinear", align_corners=False,
+                )
+
+                pred_depth = pred_depth[0, 0]  # [H, W]
+
+                depth_clamped = torch.clamp(pred_depth, 0.0, 1.0)
+
+                if depth_mapping == "log":
+                    # Exponential mapping: linearizes log-depth space
+                    log_min = math.log(depth_min)
+                    log_max = math.log(depth_max)
+                    depth_mapped = torch.exp(
+                        log_min + depth_clamped * (log_max - log_min)
+                    )
+                elif depth_mapping == "inverse":
+                    # Disparity-to-depth mapping
+                    inv_max = 1.0 / depth_min
+                    inv_min = 1.0 / depth_max
+                    inv_depth = inv_max - depth_clamped * (inv_max - inv_min)
+                    depth_mapped = 1.0 / torch.clamp(inv_depth, min=1e-6)
+                else:
+                    # "none" — raw sigmoid, same handling as DAP/DA-2
+                    depth_mapped = depth_clamped
+
+                # Normalize to [0, 1] by dividing by 98th percentile
+                # (preserves proportionality — no min subtraction)
+                p98 = torch.quantile(depth_mapped, 0.98)
+                if p98 > 0:
+                    depth_norm = torch.clamp(depth_mapped / p98, 0.0, 1.0)
+                else:
+                    depth_norm = torch.zeros_like(depth_mapped)
+
+                # All-ones mask (PanDA has no validity mask)
+                valid_mask = torch.ones_like(depth_norm)
+
+                # To [H, W, 3] for ComfyUI
+                depth_3ch = depth_norm.unsqueeze(-1).repeat(1, 1, 3)
+                mask_3ch = valid_mask.unsqueeze(-1).repeat(1, 1, 3)
+
+                depth_out.append(depth_3ch.cpu())
+                mask_out.append(mask_3ch.cpu())
+
+                pbar.update(1)
+
+        # Offload model
+        offload_device = mm.unet_offload_device()
+        panda_model.to(offload_device)
+        mm.soft_empty_cache()
+
+        return (
+            torch.stack(depth_out),
+            torch.stack(mask_out),
+        )
+
+
 NODE_CLASS_MAPPINGS = {
     "DAPModelLoader": DAPModelLoader,
     "DAPDepthEstimation": DAPDepthEstimation,
@@ -436,6 +620,9 @@ NODE_CLASS_MAPPINGS = {
     "DA2ModelLoader": DA2ModelLoader,
     "DA2DepthEstimation": DA2DepthEstimation,
     "DepthToNormals": DepthToNormals,
+    "DepthGamma": DepthGamma,
+    "PanDAModelLoader": PanDAModelLoader,
+    "PanDADepthEstimation": PanDADepthEstimation,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -446,4 +633,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "DA2ModelLoader": "DA-2 Model Loader",
     "DA2DepthEstimation": "DA-2 Depth Estimation",
     "DepthToNormals": "Depth to Normals (ERP)",
+    "DepthGamma": "Depth Gamma",
+    "PanDAModelLoader": "PanDA Model Loader",
+    "PanDADepthEstimation": "PanDA Depth Estimation",
 }
